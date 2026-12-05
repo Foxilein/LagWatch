@@ -36,7 +36,7 @@ class APITests(unittest.TestCase):
         return response.json()
 
     def test_dashboard_health_and_gateway(self):
-        self.assertEqual(self.client.get("/api/health").json(), {"status": "ok", "version": "0.1.0"})
+        self.assertEqual(self.client.get("/api/health").json(), {"status": "ok", "version": "0.2.0"})
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
         self.assertIn("LagWatch", page.text)
@@ -96,6 +96,41 @@ class APITests(unittest.TestCase):
         self.assertTrue(archived["archived"])
         self.assertEqual(self.client.get(f"{path}/history").status_code, 200)
 
+    def test_spike_threshold_accepts_numbers_and_preserves_legacy_updates(self):
+        target = self.add_target(spike_threshold_ms=12.5)
+        path = f"/api/targets/{target['id']}"
+        old_fields = {"name": "Renamed", "host": "localhost", "interval_seconds": 2, "enabled": False}
+        legacy = self.client.put(path, json=old_fields)
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(legacy.json()["spike_threshold_ms"], 12.5)
+        for invalid in (False, "40", 0.9, 60000.1):
+            with self.subTest(invalid=invalid):
+                response = self.client.put(path, json={**old_fields, "spike_threshold_ms": invalid})
+                self.assertEqual(response.status_code, 422)
+        for threshold in (1, 60000, None):
+            response = self.client.put(path, json={**old_fields, "spike_threshold_ms": threshold})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["spike_threshold_ms"], threshold)
+
+    def test_pwa_resources_are_same_origin(self):
+        page = self.client.get("/")
+        self.assertIn("manifest-src 'self'", page.headers["content-security-policy"])
+        self.assertIn("worker-src 'self'", page.headers["content-security-policy"])
+        self.assertIn('href="/manifest.webmanifest"', page.text)
+        manifest = self.client.get("/manifest.webmanifest")
+        self.assertEqual(manifest.status_code, 200)
+        self.assertEqual(manifest.headers["content-type"], "application/manifest+json")
+        self.assertEqual(manifest.json()["display"], "standalone")
+        for icon in manifest.json()["icons"]:
+            self.assertTrue(icon["src"].startswith("/static/"))
+            response = self.client.get(icon["src"])
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.headers["content-type"].startswith("image/"))
+        worker = self.client.get("/sw.js")
+        self.assertEqual(worker.status_code, 200)
+        self.assertTrue(worker.headers["content-type"].startswith("text/javascript"))
+        self.assertEqual(worker.headers["cache-control"], "no-store")
+
     def test_browser_probe_and_http_protections(self):
         response = self.client.get("/api/browser-probe")
         self.assertEqual(response.status_code, 204)
@@ -121,6 +156,7 @@ class APITests(unittest.TestCase):
         self.addCleanup(writer.close)
         target = writer.create_target({
             "name": "Archive fixture", "host": "127.0.0.1", "interval_seconds": 2, "enabled": True,
+            "spike_threshold_ms": 14,
         })
         samples = [("ok", 10), ("ok", 14), ("timeout", None), ("timeout", None),
                    ("timeout", None), ("error", None), ("ok", 20)]
@@ -135,6 +171,8 @@ class APITests(unittest.TestCase):
         self.assertEqual(history["stats"]["loss_pct"], 50)
         self.assertEqual(history["stats"]["sent"], 6)
         self.assertEqual(history["stats"]["errors"], 1)
+        for label, expected in (("min", 10), ("max", 20), ("p95", 20), ("p99", 20)):
+            self.assertEqual(history["stats"][f"latency_{label}_ms"], expected)
         self.assertEqual(history["outages"][0]["started_at"], now - 76)
         self.assertEqual(history["outages"][0]["ended_at"], now - 68)
         activity = self.client.get(f"/api/outages?start={now - 100}&end={now}").json()
@@ -142,6 +180,21 @@ class APITests(unittest.TestCase):
         self.assertEqual(activity["outages"][0], {**history["outages"][0], "target_id": target_id})
         empty_activity = self.client.get(f"/api/outages?start={now - 67}&end={now}").json()
         self.assertEqual(empty_activity, {"outages": [], "outages_total": 0})
+
+        spikes = self.client.get(f"/api/spikes?start={now - 100}&end={now}").json()
+        self.assertEqual(spikes, {"spikes_total": 2, "spikes": [
+            {"target_id": target_id, "timestamp": now - 68, "latency_ms": 20, "threshold_ms": 14},
+            {"target_id": target_id, "timestamp": now - 78, "latency_ms": 14, "threshold_ms": 14},
+        ]})
+        filtered_spikes = self.client.get(
+            f"/api/spikes?target_id={target_id}&start={now - 80}&end={now - 70}",
+        ).json()
+        self.assertEqual(filtered_spikes["spikes"], spikes["spikes"][1:])
+        self.assertEqual(self.client.get("/api/spikes?target_id=999").status_code, 404)
+        series = self.client.get(
+            f"{path}/history?start={now - 100}&end={now}&series_only=true",
+        ).json()
+        self.assertEqual(series, {"points": history["points"], "bucket_seconds": history["bucket_seconds"]})
         partial = self.client.get(f"{path}/history?start={now - 77}&end={now - 70}").json()
         self.assertEqual(partial["stats"]["loss_pct"], 100)
         self.assertEqual(partial["stats"]["received"], 0)

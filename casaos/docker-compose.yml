@@ -1,0 +1,61 @@
+name: lagwatch-casaos
+
+services:
+  lagwatch:
+    image: ghcr.io/foxilein/lagwatch:0.2.0
+    network_mode: host
+    environment:
+      LAGWATCH_HOST: "127.0.0.1"
+      LAGWATCH_PORT: "8765"
+      LAGWATCH_TRUSTED_HOSTS: ""
+      LAGWATCH_RETENTION_DAYS: "30"
+    volumes:
+      - lagwatch-casaos-data:/data
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    read_only: true
+    restart: unless-stopped
+    x-casaos:
+      envs:
+        - container: LAGWATCH_HOST
+          description:
+            en_US: Use the CasaOS server's private LAN address for intentional LAN access.
+            de_DE: Für gewollten LAN-Zugriff hier die private LAN-Adresse des CasaOS-Servers eintragen.
+        - container: LAGWATCH_PORT
+          description:
+            en_US: Dashboard port on the CasaOS server.
+            de_DE: Port des Dashboards auf dem CasaOS-Server.
+        - container: LAGWATCH_TRUSTED_HOSTS
+          description:
+            en_US: Comma-separated local DNS names, optional.
+            de_DE: Optionale, kommagetrennte lokale DNS-Namen.
+        - container: LAGWATCH_RETENTION_DAYS
+          description:
+            en_US: Number of days to retain monitoring history, from 1 to 365.
+            de_DE: Anzahl der Tage, für die Messdaten aufbewahrt werden, zwischen 1 und 365.
+
+volumes:
+  lagwatch-casaos-data:
+    name: lagwatch-casaos-data
+
+x-casaos:
+  id: io.github.foxilein.lagwatch
+  architectures: [amd64, arm64]
+  main: lagwatch
+  author: Foxilein
+  developer: Foxilein
+  category: Networking
+  icon: https://raw.githubusercontent.com/Foxilein/LagWatch/v0.2.0/lagwatch/static/logo.svg
+  title:
+    en_US: LagWatch
+    de_DE: LagWatch
+  tagline:
+    en_US: Network monitoring for gaming and streaming
+    de_DE: Netzwerküberwachung für Gaming und Streaming
+  description:
+    en_US: Monitor latency, jitter, packet loss, spikes and outages on your own server.
+    de_DE: Überwache Latenz, Jitter, Paketverlust, Spitzen und Ausfälle auf deinem eigenen Server.
+  scheme: http
+  index: /
+  port_map: "8765"
+  version: "0.2.0"

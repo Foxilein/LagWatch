@@ -23,7 +23,16 @@ def main():
             return response.status, response.read()
 
     status, body = call("/api/health")
-    assert status == 200 and json.loads(body)["status"] == "ok"
+    health = json.loads(body)
+    assert status == 200 and health["status"] == "ok"
+    expected_version = os.environ.get("LAGWATCH_EXPECTED_VERSION")
+    if expected_version:
+        assert health["version"] == expected_version
+
+    status, body = call("/manifest.webmanifest")
+    assert status == 200 and json.loads(body)["display"] == "standalone"
+    status, body = call("/sw.js")
+    assert status == 200 and b"lagwatch-shell-" in body
 
     status, _ = call("/api/browser-probe")
     assert status == 204

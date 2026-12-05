@@ -1,6 +1,6 @@
 # Security policy
 
-The current 0.1.x line receives security fixes. Update to the latest available patch release in that line.
+Security fixes target the latest published minor release. Update to its latest available patch release.
 
 Report suspected vulnerabilities privately through GitHub. Include the version, installation method, affected component, reproduction steps and impact. Remove private network data, credentials and database files from the report. [Report a vulnerability](https://github.com/Foxilein/LagWatch/security/advisories/new)
 

@@ -1,6 +1,6 @@
 services:
   lagwatch:
-    image: lagwatch:0.1.0
+    image: "${LAGWATCH_IMAGE:-lagwatch:0.2.0}"
     build: .
     network_mode: host
     environment:

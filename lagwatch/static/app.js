@@ -17,6 +17,13 @@ const series = [
   { key: "loss", label: "packetLoss", unit: "%", color: "--peach", field: "loss_pct" },
 ];
 const hiddenSeries = new Set();
+const comparisonStyles = [
+  { color: "--blue", dash: [8, 4] },
+  { color: "--red", dash: [2, 4] },
+  { color: "--green", dash: [9, 3, 2, 3] },
+];
+const comparisonSelection = new Map();
+const comparisonPanel = byId("comparison-targets");
 
 let locale = localStorage.getItem("lagwatch-language");
 if (!Object.hasOwn(messages, locale)) locale = navigator.language.startsWith("de") ? "de" : "en";
@@ -31,6 +38,8 @@ let customRange = null;
 let history = null;
 let historyRange = null;
 let historyError = false;
+let comparisonHistories = new Map();
+let comparisonError = false;
 let historyRangeError = null;
 let historyRequest = null;
 let targetsRequest = null;
@@ -95,8 +104,8 @@ function localNumber(value, digits = 2) {
     : "—";
 }
 
-function dateTime(timestamp) {
-  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" })
+function dateTime(timestamp, timeStyle = "short") {
+  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle })
     .format(timestamp * 1000);
 }
 
@@ -134,6 +143,11 @@ function emptyItem(symbol, title, description) {
 }
 
 function selectDashboardTarget(id) {
+  if (id === selectedId) return;
+  const promotedStyle = comparisonSelection.get(id);
+  if (comparisonSelection.delete(id) && selectedId !== null) {
+    comparisonSelection.set(selectedId, promotedStyle);
+  }
   selectedId = id;
   resetHistory();
   if (view === "dashboard") {
@@ -165,7 +179,7 @@ function targetRow(target, configurable = false) {
   row.append(setStatus(element("span"), sampleStatus(target)));
   if (configurable && !target.archived) {
     const actions = element("div", "item-actions");
-    const edit = labeledIconButton("edit", "edit", () => openTargetDialog(target));
+    const edit = labeledIconButton("edit", "edit", () => openTargetDialog(targetById(target.id)));
     edit.dataset.action = "edit";
     actions.append(
       edit,
@@ -178,6 +192,7 @@ function targetRow(target, configurable = false) {
 
 function eventRow(outage, showTarget) {
   const row = element("div", "item-row");
+  row.dataset.event = "outage";
   const endState = outage.ended_reason ?? "ended";
   const status = !outage.ended_at ? "outage" : endState;
   const mark = element("span", "item-icon" + (status === "outage" ? " warning" : ""));
@@ -189,6 +204,22 @@ function eventRow(outage, showTarget) {
   text.append(element("strong", "", showTarget ? targetName : t("outage")));
   text.append(element("small", "", start + " – " + end));
   row.append(mark, text, setStatus(element("span"), status));
+  return row;
+}
+
+function spikeRow(spike) {
+  const row = element("div", "item-row");
+  row.dataset.event = "spike";
+  const mark = element("span", "item-icon warning");
+  mark.append(icon("pulse"));
+  const text = element("div", "item-main");
+  text.append(element("strong", "", targetById(spike.target_id)?.name ?? t("target")));
+  const measurement = t("spikeMeasurement", {
+    latency: localNumber(spike.latency_ms),
+    threshold: localNumber(spike.threshold_ms),
+  });
+  text.append(element("small", "", dateTime(spike.timestamp, "medium") + " · " + measurement));
+  row.append(mark, text, setStatus(element("span"), "degraded", "latencySpike"));
   return row;
 }
 
@@ -207,6 +238,8 @@ function resetHistory() {
   history = null;
   historyRange = null;
   historyError = false;
+  comparisonHistories.clear();
+  comparisonError = false;
   historyRangeError = null;
   historyFetchedAt = 0;
 }
@@ -220,6 +253,7 @@ function renderMetricGrid() {
     ["loss", "packetLoss", "loss", stats?.loss_pct, "%"],
     ["errors", "errorRate", "alert", total ? stats.errors : null, ""],
   ];
+  byId("metrics-target").textContent = targetById(selectedId)?.name ?? "";
   byId("metrics").replaceChildren(...cards.map(([type, title, symbol, value, unit]) => {
     const card = element("div", "metric-card");
     card.dataset.type = type;
@@ -231,6 +265,70 @@ function renderMetricGrid() {
     if (Number.isFinite(value) && unit) measurement.append(element("small", "", unit));
     card.append(heading, measurement);
     return card;
+  }));
+  const percentiles = [
+    ["latency-min", "minimumLatency", stats?.latency_min_ms],
+    ["latency-max", "maximumLatency", stats?.latency_max_ms],
+    ["latency-p95", "p95Latency", stats?.latency_p95_ms],
+    ["latency-p99", "p99Latency", stats?.latency_p99_ms],
+  ];
+  byId("latency-percentiles").replaceChildren(...percentiles.map(([type, title, value]) => {
+    const stat = element("div", "latency-stat");
+    stat.dataset.type = type;
+    const measurement = element("strong", "", localNumber(value));
+    if (Number.isFinite(value)) measurement.append(element("small", "", " ms"));
+    stat.append(element("span", "", t(title)), measurement);
+    return stat;
+  }));
+}
+
+function comparisonDash(index) {
+  return element("i", "comparison-dash comparison-" + index);
+}
+
+function renderComparisonPicker() {
+  const candidates = targets.filter(({ id }) => id !== selectedId);
+  byId("comparison-picker").hidden = !candidates.length || selectedId === null;
+  const count = comparisonSelection.size;
+  const countLabel = byId("comparison-count");
+  countLabel.hidden = !count;
+  countLabel.textContent = t("compareSelected", { count });
+  const limit = byId("comparison-limit");
+  limit.hidden = count < comparisonStyles.length;
+  limit.textContent = t("comparisonLimit", { count: comparisonStyles.length + 1 });
+  const fingerprint = JSON.stringify([locale, candidates.map(({ id, name, archived }) => [id, name, archived])]);
+  if (comparisonPanel.dataset.fingerprint !== fingerprint) {
+    const focused = comparisonPanel.contains(document.activeElement) ? document.activeElement.value : null;
+    comparisonPanel.dataset.fingerprint = fingerprint;
+    comparisonPanel.replaceChildren(...candidates.map(({ id, name, archived }) => {
+      const option = element("label", "comparison-option");
+      const input = element("input");
+      input.type = "checkbox";
+      input.value = String(id);
+      option.append(input, element("span", "", archived ? name + " (" + t("archived") + ")" : name));
+      return option;
+    }));
+    if (focused !== null) comparisonPanel.querySelector('input[value="' + focused + '"]')?.focus();
+  }
+  for (const option of comparisonPanel.querySelectorAll("input")) {
+    option.checked = comparisonSelection.has(Number(option.value));
+    option.disabled = !option.checked && count >= comparisonStyles.length;
+  }
+}
+
+function renderComparisonLegend() {
+  const legend = byId("comparison-legend");
+  legend.hidden = !comparisonSelection.size;
+  legend.replaceChildren(...Array.from(comparisonSelection, ([id, index]) => {
+    const chip = element("span", "comparison-chip");
+    chip.dataset.compareTarget = String(id);
+    const data = comparisonHistories.get(id);
+    if (data && !data.points.some(({ latency_ms }) => Number.isFinite(latency_ms))) {
+      chip.append(comparisonDash(index), element("span", "", targetById(id)?.name), element("small", "", t("comparisonPending")));
+    } else {
+      chip.append(comparisonDash(index), element("span", "", targetById(id)?.name));
+    }
+    return chip;
   }));
 }
 
@@ -252,23 +350,47 @@ function createLegend() {
   byId("chart-metrics").replaceChildren(...buttons);
 }
 
-function renderHistory() {
-  const points = (history?.points ?? []).map((point) => ({
+function chartPoints(data) {
+  return (data?.points ?? []).map((point) => ({
     timestamp: point.timestamp * 1000,
     latency: point.latency_ms,
     jitter: point.jitter_ms,
     loss: point.loss_pct,
   }));
+}
+
+function chartGap(data, target) {
+  return Math.max(data?.bucket_seconds ?? 1, target?.interval_seconds ?? 1) * 2300;
+}
+
+function renderHistory() {
+  const points = chartPoints(history);
   const currentTarget = targetById(selectedId);
   const range = historyRange ?? currentRange();
   const colors = getComputedStyle(root);
-  const usablePoints = points.some((point) => series.some(({ key }) => Number.isFinite(point[key])));
+  const comparisons = Array.from(comparisonSelection, ([id, index]) => {
+    const data = comparisonHistories.get(id);
+    const target = targetById(id);
+    const style = comparisonStyles[index];
+    return {
+      points: chartPoints(data),
+      label: target?.name ?? t("target"),
+      color: colors.getPropertyValue(style.color).trim(),
+      dash: style.dash,
+      gapMs: chartGap(data, target),
+    };
+  });
+  const usablePoints = points.some((point) => series.some(({ key }) => Number.isFinite(point[key])))
+    || comparisons.some(({ points: compared }) => compared.some(({ latency }) => Number.isFinite(latency)));
+  const bucketSeconds = history?.bucket_seconds ?? comparisonHistories.values().next().value?.bucket_seconds ?? 1;
   historyChart.setData({
     points,
+    comparisons,
     start: range.start * 1000,
     end: range.end * 1000,
     locale,
-    gapMs: Math.max(history?.bucket_seconds ?? 1, currentTarget?.interval_seconds ?? 1) * 2300,
+    gapMs: chartGap(history, currentTarget),
+    bucketMs: bucketSeconds * 1000,
     metrics: series.map(({ key, label, unit, color }) => ({
       key, label: t(label), unit, color: colors.getPropertyValue(color).trim(), visible: !hiddenSeries.has(key),
     })),
@@ -305,11 +427,13 @@ function renderHistory() {
     exportLink.removeAttribute("aria-disabled");
   }
   setError("history-error", historyRangeError ?? (historyError ? "requestFailed" : null));
+  setError("comparison-error", comparisonError ? "comparisonFailed" : null);
   renderMetricGrid();
+  renderComparisonLegend();
   const recent = (history?.outages ?? []).slice(0, 3);
   byId("dashboard-events").replaceChildren(...(recent.length
     ? recent.map((outage) => eventRow(outage, false))
-    : [emptyItem("clock", "noEvents", "noEventsHint")]));
+    : [emptyItem("clock", "noOutages")]));
 }
 
 function renderTargetSelect() {
@@ -334,6 +458,7 @@ function renderDashboard() {
   if (!statuses.length && active.length) health[1] = "paused";
   setStatus(byId("monitor-status"), ...health);
   renderTargetSelect();
+  renderComparisonPicker();
   const node = byId("dashboard-targets");
   if (!node.contains(document.activeElement)) {
     node.replaceChildren(...(active.length
@@ -363,9 +488,9 @@ function renderActivity() {
     node.replaceChildren(...(activityError ? [] : [emptyItem("clock", "loading")]));
     return;
   }
-  const { outages: events, outages_total: total } = activity;
-  const rows = events.length ? events.map((outage) => eventRow(outage, true))
-    : [emptyItem("clock", "noEvents", "noEventsHint")];
+  const { events, total } = activity;
+  const rows = events.map(({ outage, spike }) => outage ? eventRow(outage, true) : spikeRow(spike));
+  if (!rows.length && !activityError) rows.push(emptyItem("clock", "noEvents", "noEventsHint"));
   if (events.length < total) rows.push(element("p", "events-count", t("eventsShown", { count: events.length, total })));
   node.replaceChildren(...rows);
 }
@@ -394,6 +519,12 @@ async function loadTargets() {
       selectedId = activeTargets()[0]?.id ?? targets[0]?.id ?? null;
       resetHistory();
     }
+    for (const id of comparisonSelection.keys()) {
+      if (id === selectedId || !targetById(id)) {
+        comparisonSelection.delete(id);
+        comparisonHistories.delete(id);
+      }
+    }
     connectionError = false;
   } catch {
     if (request.signal.aborted) return;
@@ -413,15 +544,22 @@ async function loadHistory() {
   const id = selectedId;
   const range = currentRange();
   historyFetchedAt = Date.now();
-  try {
-    const data = await api("/api/targets/" + id + "/history?" + rangeQuery(range), { signal: request.signal });
-    if (request.signal.aborted) return;
-    history = data;
+  const query = rangeQuery(range);
+  const comparisonIds = [...comparisonSelection.keys()];
+  const fetchHistory = (target, filters) => api("/api/targets/" + target + "/history?" + filters, { signal: request.signal });
+  const [primary, ...secondary] = await Promise.allSettled([
+    fetchHistory(id, query),
+    ...comparisonIds.map((target) => fetchHistory(target, query + "&series_only=true")),
+  ]);
+  if (request.signal.aborted) return;
+
+  historyError = primary.status === "rejected";
+  comparisonError = secondary.some(({ status }) => status === "rejected");
+  if (!historyError || !history) {
+    history = primary.value ?? null;
     historyRange = range;
-    historyError = false;
-  } catch {
-    if (request.signal.aborted) return;
-    historyError = true;
+    comparisonHistories = new Map(secondary.flatMap((result, index) =>
+      result.status === "fulfilled" ? [[comparisonIds[index], result.value]] : []));
   }
   renderHistory();
 }
@@ -434,14 +572,21 @@ async function loadActivity() {
   const end = Date.now() / 1000;
   const query = rangeQuery({ start: end - Number(byId("activity-range").value), end });
   activityFetchedAt = Date.now();
-  try {
-    const data = await api("/api/outages?" + query, { signal: request.signal });
-    if (request.signal.aborted) return;
-    activity = data;
-    activityError = false;
-  } catch {
-    if (request.signal.aborted) return;
-    activityError = true;
+  const [outages, spikes] = await Promise.allSettled([
+    api("/api/outages?" + query, { signal: request.signal }),
+    api("/api/spikes?" + query, { signal: request.signal }),
+  ]);
+  if (request.signal.aborted) return;
+  activityError = outages.status === "rejected" || spikes.status === "rejected";
+  if (outages.value || spikes.value) {
+    const events = [
+      ...(outages.value?.outages ?? []).map((outage) => ({ timestamp: outage.started_at, outage })),
+      ...(spikes.value?.spikes ?? []).map((spike) => ({ timestamp: spike.timestamp, spike })),
+    ];
+    activity = {
+      events: events.sort((left, right) => right.timestamp - left.timestamp).slice(0, 500),
+      total: (outages.value?.outages_total ?? 0) + (spikes.value?.spikes_total ?? 0),
+    };
   }
   renderActivity();
 }
@@ -520,6 +665,7 @@ function openTargetDialog(target = null) {
   targetFields.namedItem("name").value = target?.name ?? "";
   targetFields.namedItem("host").value = target?.host ?? "";
   targetFields.namedItem("interval_seconds").value = target?.interval_seconds ?? 2;
+  targetFields.namedItem("spike_threshold_ms").value = target?.spike_threshold_ms ?? "";
   targetFields.namedItem("enabled").checked = target?.enabled ?? true;
   targetDialog.showModal();
 }
@@ -566,11 +712,13 @@ function lockDialog(form, locked) {
 
 async function saveTarget(event) {
   event.preventDefault();
+  const threshold = targetFields.namedItem("spike_threshold_ms");
   const data = {
     name: targetFields.namedItem("name").value.trim(),
     host: targetFields.namedItem("host").value.trim(),
     interval_seconds: targetFields.namedItem("interval_seconds").valueAsNumber,
     enabled: targetFields.namedItem("enabled").checked,
+    spike_threshold_ms: threshold.value === "" ? null : threshold.valueAsNumber,
   };
   const editedId = editing?.id;
   if (!editedId) data.is_gateway = data.host === detectedGateway;
@@ -581,12 +729,14 @@ async function saveTarget(event) {
     const target = await api(editedId ? "/api/targets/" + editedId : "/api/targets", {
       method: editedId ? "PUT" : "POST", data,
     });
-    targetDialog.close();
-    if (!editedId) {
+    if (editedId) {
+      targets = targets.map((previous) => previous.id === target.id ? target : previous);
+    } else {
       targets = [...targets, target];
       selectedId = target.id;
       resetHistory();
     }
+    targetDialog.close();
     await refresh();
     if (view === "targets") {
       renderTargetManagement(true);
@@ -723,6 +873,23 @@ byId("detect-gateway").addEventListener("click", detectGateway);
 targetForm.addEventListener("submit", saveTarget);
 byId("remove-form").addEventListener("submit", archiveTarget);
 targetSelect.addEventListener("change", () => selectDashboardTarget(Number(targetSelect.value)));
+comparisonPanel.addEventListener("change", (event) => {
+  const input = event.target;
+  if (!input.matches('input[type="checkbox"]') || input.disabled) return;
+  const id = Number(input.value);
+  if (input.checked) {
+    const used = new Set(comparisonSelection.values());
+    const index = comparisonStyles.findIndex((_style, index) => !used.has(index));
+    if (index >= 0) comparisonSelection.set(id, index);
+  } else {
+    comparisonSelection.delete(id);
+    comparisonHistories.delete(id);
+  }
+  comparisonError = false;
+  renderComparisonPicker();
+  renderHistory();
+  void loadHistory();
+});
 byId("ranges").addEventListener("click", (event) => {
   const button = event.target.closest("[data-range]");
   if (!button) return;

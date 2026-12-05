@@ -2,11 +2,15 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#101725">
   <title>LagWatch</title>
   <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/pwa.js"></script>
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
@@ -16,6 +20,7 @@
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
     <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-7 4 14 3-7h5"/></symbol>
+    <symbol id="i-compare" viewBox="0 0 24 24"><path d="M3 19h18M5 8v7m5-12v12m5-8v8m5-10v10"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
@@ -43,14 +48,14 @@
     <nav class="navigation" id="navigation" data-label="navMenu">
       <a href="#dashboard" data-view="dashboard" aria-current="page"><svg class="icon"><use href="#i-dashboard"/></svg><span data-i18n="dashboard">Dashboard</span></a>
       <a href="#targets" data-view="targets"><svg class="icon"><use href="#i-target"/></svg><span data-i18n="targets">Targets</span></a>
-      <a href="#activity" data-view="activity"><svg class="icon"><use href="#i-clock"/></svg><span data-i18n="activity">Activity log</span></a>
+      <a href="#activity" data-view="activity" data-label="activity"><svg class="icon"><use href="#i-clock"/></svg><span data-i18n="activityNav">Activity</span></a>
       <a href="#browser" data-view="browser"><svg class="icon"><use href="#i-monitor"/></svg><span data-i18n="browserTest">Browser test</span></a>
     </nav>
     <div class="sidebar-footer">
       <span class="server-mark"><svg class="icon"><use href="#i-pulse"/></svg></span>
       <div>
         <span class="server-label" data-i18n="localMonitor">Local monitor</span>
-        <small>v0.1.0</small>
+        <small>v0.2.0</small>
       </div>
     </div>
   </aside>
@@ -89,7 +94,14 @@
           </svg>
         </header>
 
-        <div class="metric-grid" id="metrics"></div>
+        <section class="measurement-overview" aria-labelledby="metrics-title">
+          <div class="measurements-heading">
+            <h2 id="metrics-title" data-i18n="primaryMeasurements">Measurement summary</h2>
+            <span id="metrics-target"></span>
+          </div>
+          <div class="metric-grid" id="metrics"></div>
+          <div class="latency-grid" id="latency-percentiles"></div>
+        </section>
 
         <section class="panel history-panel" aria-labelledby="history-title">
           <div class="panel-header history-header">
@@ -99,10 +111,13 @@
           <div class="history-controls">
             <label class="target-select-wrap">
               <svg class="icon"><use href="#i-target"/></svg>
-              <select id="target-select" data-label="chooseTarget" aria-label="Select a target"></select>
+              <select id="target-select" data-label="primaryTarget" aria-label="Primary target"></select>
             </label>
             <div class="time-controls">
               <div id="ranges" class="segments" role="group" data-label="history">
+                <button type="button" data-range="60" data-i18n="oneMinute" aria-pressed="false">1m</button>
+                <button type="button" data-range="300" data-i18n="fiveMinutes" aria-pressed="false">5m</button>
+                <button type="button" data-range="900" data-i18n="fifteenMinutes" aria-pressed="false">15m</button>
                 <button type="button" data-range="3600" data-i18n="oneHour" aria-pressed="true">1h</button>
                 <button type="button" data-range="21600" data-i18n="sixHours" aria-pressed="false">6h</button>
                 <button type="button" data-range="86400" data-i18n="day" aria-pressed="false">24h</button>
@@ -112,12 +127,25 @@
               <button type="button" id="custom-toggle" class="button button-secondary button-icon" data-label="custom" aria-label="Custom" aria-expanded="false" aria-controls="custom-range"><svg class="icon"><use href="#i-calendar"/></svg></button>
             </div>
           </div>
+          <details id="comparison-picker" hidden>
+            <summary class="button button-secondary">
+              <svg class="icon"><use href="#i-compare"/></svg>
+              <span data-i18n="compareTargets">Compare targets</span>
+              <span id="comparison-count" hidden></span>
+            </summary>
+            <div class="comparison-panel">
+              <p data-i18n="comparisonDescription">Choose targets to compare latency. Statistics and CSV still use the primary target.</p>
+              <div id="comparison-targets" class="comparison-targets" role="group" data-label="compareTargets"></div>
+              <p id="comparison-limit" role="status" hidden></p>
+            </div>
+          </details>
           <form id="custom-range" class="custom-range" hidden>
             <label><span data-i18n="start">From</span><input id="range-start" type="datetime-local" required></label>
             <label><span data-i18n="end">To</span><input id="range-end" type="datetime-local" required></label>
             <button type="submit" class="button button-secondary" data-i18n="apply">Apply</button>
           </form>
           <p id="history-error" class="field-error" role="alert" hidden></p>
+          <p id="comparison-error" class="field-error" role="status" hidden></p>
           <div class="chart-viewport">
             <canvas id="history-chart" tabindex="0" role="img"></canvas>
             <div id="chart-tooltip" class="chart-tooltip" hidden></div>
@@ -131,6 +159,7 @@
             <div id="chart-metrics" class="chart-legend"></div>
             <span id="sample-count" class="sample-count"></span>
           </div>
+          <div id="comparison-legend" class="comparison-legend" hidden></div>
         </section>
 
         <div class="dashboard-bottom">
@@ -143,7 +172,7 @@
           </section>
           <section class="panel small-panel" aria-labelledby="recent-title">
             <div class="panel-header">
-              <h2 id="recent-title" data-i18n="recentEvents">Recent events</h2>
+              <h2 id="recent-title" data-i18n="recentOutages">Recent outages</h2>
               <a class="text-link" href="#activity"><span data-i18n="viewActivity">View activity</span><svg class="icon"><use href="#i-chevron"/></svg></a>
             </div>
             <div id="dashboard-events" class="item-list"></div>
@@ -217,6 +246,11 @@
           <button type="button" class="button button-secondary" id="detect-gateway"><svg class="icon"><use href="#i-router"/></svg><span data-i18n="detectGateway">Detect gateway</span></button>
         </div>
         <label><span data-i18n="interval">Interval (seconds)</span><input name="interval_seconds" type="number" min="1" max="300" step="1" required></label>
+        <label>
+          <span data-i18n="spikeThreshold">Latency spike threshold (ms)</span>
+          <input name="spike_threshold_ms" type="number" min="1" max="60000" step="any" inputmode="decimal" aria-describedby="spike-threshold-hint">
+          <small id="spike-threshold-hint" data-i18n="spikeThresholdHint">Leave blank to disable spike logging.</small>
+        </label>
         <label class="checkbox"><input type="checkbox" name="enabled"><span data-i18n="enabled">Enabled</span></label>
         <p id="target-error" class="field-error" role="alert" hidden></p>
       </div>

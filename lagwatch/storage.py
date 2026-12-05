@@ -1,4 +1,4 @@
-"""SQLite persistence for targets, measurements, and outages."""
+"""SQLite persistence for targets, measurements, outages, and latency spikes."""
 
 import math
 import sqlite3
@@ -12,6 +12,7 @@ from threading import Lock
 MAX_TARGETS = 32
 MAX_CHART_POINTS = 720
 MAX_HISTORY_OUTAGES = 500
+MAX_SPIKES = 500
 EXPORT_BATCH_SIZE = 1_000
 PRUNE_BATCH_SIZE = 5_000
 
@@ -24,7 +25,8 @@ CREATE TABLE IF NOT EXISTS targets (
     enabled INTEGER NOT NULL,
     is_gateway INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1,
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0,
+    spike_threshold_ms REAL
 );
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,6 +55,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS outages_open ON outages(target_id) WHERE ended
 CREATE INDEX IF NOT EXISTS outages_target_start ON outages(target_id, started_at);
 CREATE INDEX IF NOT EXISTS outages_end ON outages(ended_at);
 CREATE INDEX IF NOT EXISTS outages_start ON outages(started_at);
+CREATE TABLE IF NOT EXISTS spikes (
+    sample_id INTEGER PRIMARY KEY REFERENCES samples(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES targets(id),
+    timestamp REAL NOT NULL,
+    latency_ms REAL NOT NULL,
+    threshold_ms REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS spikes_time ON spikes(timestamp);
+CREATE INDEX IF NOT EXISTS spikes_target_time ON spikes(target_id, timestamp);
 """
 
 TARGET_QUERY = """
@@ -67,7 +78,8 @@ LEFT JOIN samples AS s ON s.id = (
 
 BUCKET_QUERY = """
 SELECT MAX(timestamp) AS timestamp, SUM(latency_ms) AS latency_sum,
-       COUNT(latency_ms) AS received, SUM(jitter_ms) AS jitter_sum,
+       COUNT(latency_ms) AS received, MIN(latency_ms) AS latency_min,
+       MAX(latency_ms) AS latency_max, SUM(jitter_ms) AS jitter_sum,
        COUNT(jitter_ms) AS jitter_count,
        COUNT(CASE WHEN status = 'timeout' THEN 1 END) AS lost,
        COUNT(CASE WHEN status = 'error' THEN 1 END) AS errors
@@ -101,6 +113,34 @@ def _loss_pct(lost: int, received: int) -> float | None:
     return 100 * lost / sent if sent else None
 
 
+def _latency_percentiles(
+    db: sqlite3.Connection, target_id: int, start: float, end: float,
+    received: int, minimum: float | None, maximum: float | None,
+) -> tuple[float | None, float | None]:
+    if minimum == maximum:
+        return maximum, maximum
+    # Nearest rank is ceil(n * p / 100) in ascending order. Counting from
+    # the top retains only the highest floor(0.05 * n) + 1 values.
+    p95_offset = received * 5 // 100
+    p99_offset = received // 100
+    if p95_offset == 0:
+        return maximum, maximum
+    row = db.execute(
+        """
+        WITH highest AS (
+            SELECT latency_ms FROM samples
+            WHERE target_id = ? AND timestamp BETWEEN ? AND ? AND latency_ms IS NOT NULL
+            ORDER BY latency_ms DESC LIMIT ?
+        )
+        SELECT MIN(latency_ms) AS p95,
+               (SELECT latency_ms FROM highest ORDER BY latency_ms DESC LIMIT 1 OFFSET ?) AS p99
+        FROM highest
+        """,
+        (target_id, start, end, p95_offset + 1, p99_offset),
+    ).fetchone()
+    return row["p95"], row["p99"]
+
+
 class Storage:
     """Keep a single serialized writer and give readers independent snapshots."""
 
@@ -127,7 +167,11 @@ class Storage:
             db = self._connect(write=True)
             try:
                 db.execute("PRAGMA journal_mode=WAL")
-                db.executescript(SCHEMA)
+                db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(targets)")}
+                if "spike_threshold_ms" not in columns:
+                    db.execute("ALTER TABLE targets ADD COLUMN spike_threshold_ms REAL")
+                db.commit()
             except BaseException:
                 db.close()
                 raise
@@ -166,8 +210,8 @@ class Storage:
                 raise TargetLimitError(f"LagWatch supports up to {MAX_TARGETS} targets")
             cursor = db.execute(
                 """
-                INSERT INTO targets(name, host, interval_seconds, enabled, is_gateway)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO targets(name, host, interval_seconds, enabled, is_gateway, spike_threshold_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data["name"],
@@ -175,6 +219,7 @@ class Storage:
                     data["interval_seconds"],
                     data["enabled"],
                     data.get("is_gateway", False),
+                    data.get("spike_threshold_ms"),
                 ),
             )
             return self._get_target(db, cursor.lastrowid)
@@ -189,13 +234,14 @@ class Storage:
             state_changed = current["enabled"] != data["enabled"]
             revision = current["revision"] + int(host_changed or state_changed)
             gateway = data.get("is_gateway", current["is_gateway"] and not host_changed)
+            spike_threshold = data.get("spike_threshold_ms", current["spike_threshold_ms"])
             if host_changed or state_changed:
                 reason = "changed" if host_changed else "disabled"
                 self._end_outage(db, target_id, time.time(), reason)
             db.execute(
                 """
                 UPDATE targets SET name = ?, host = ?, interval_seconds = ?, enabled = ?,
-                                   is_gateway = ?, revision = ? WHERE id = ?
+                                   is_gateway = ?, revision = ?, spike_threshold_ms = ? WHERE id = ?
                 """,
                 (
                     data["name"],
@@ -204,6 +250,7 @@ class Storage:
                     data["enabled"],
                     gateway,
                     revision,
+                    spike_threshold,
                     target_id,
                 ),
             )
@@ -235,7 +282,8 @@ class Storage:
             with self._writer as db:
                 db.execute("BEGIN IMMEDIATE")
                 current = db.execute(
-                    "SELECT revision, enabled, archived FROM targets WHERE id = ?", (target_id,)
+                    "SELECT revision, enabled, archived, spike_threshold_ms FROM targets WHERE id = ?",
+                    (target_id,),
                 ).fetchone()
                 if current is None or current["revision"] != revision or not current["enabled"] or current["archived"]:
                     return False
@@ -249,7 +297,7 @@ class Storage:
                 jitter = None
                 if status == "ok" and previous and previous[0]["status"] == "ok":
                     jitter = abs(latency_ms - previous[0]["latency_ms"])
-                db.execute(
+                sample = db.execute(
                     """
                     INSERT INTO samples(target_id, revision, timestamp, status, latency_ms, jitter_ms)
                     VALUES (?, ?, ?, ?, ?, ?)
@@ -257,6 +305,15 @@ class Storage:
                     (target_id, revision, timestamp, status, latency_ms, jitter),
                 )
                 if status == "ok":
+                    threshold = current["spike_threshold_ms"]
+                    if threshold is not None and latency_ms >= threshold:
+                        db.execute(
+                            """
+                            INSERT INTO spikes(sample_id, target_id, timestamp, latency_ms, threshold_ms)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (sample.lastrowid, target_id, timestamp, latency_ms, threshold),
+                        )
                     self._end_outage(db, target_id, timestamp, "recovered")
                 if status == "timeout" and len(previous) == 2 and all(r["status"] == "timeout" for r in previous):
                     db.execute(
@@ -279,11 +336,12 @@ class Storage:
             (timestamp, reason, target_id),
         )
 
-    def history(self, target_id: int, start: float, end: float) -> dict:
+    def history(self, target_id: int, start: float, end: float, *, series_only: bool = False) -> dict:
         width = max(1, math.ceil((end - start) / MAX_CHART_POINTS))
         bucket_count = max(1, math.ceil((end - start) / width))
         points = []
         latency_sum = jitter_sum = 0.0
+        latency_min = latency_max = None
         received = lost = errors = jitter_count = 0
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
@@ -307,17 +365,32 @@ class Storage:
                         "loss_pct": _loss_pct(bucket["lost"], bucket["received"]),
                     }
                 )
+                if series_only:
+                    continue
                 latency_sum += bucket_latency
                 jitter_sum += bucket_jitter
+                if bucket["received"]:
+                    low, high = bucket["latency_min"], bucket["latency_max"]
+                    latency_min = low if latency_min is None else min(latency_min, low)
+                    latency_max = high if latency_max is None else max(latency_max, high)
                 received += bucket["received"]
                 jitter_count += bucket["jitter_count"]
                 lost += bucket["lost"]
                 errors += bucket["errors"]
+            if series_only:
+                return {"points": points, "bucket_seconds": width}
+            latency_p95, latency_p99 = _latency_percentiles(
+                db, target_id, start, end, received, latency_min, latency_max,
+            )
             outages = self._outage_results(db, start, end, target_id)
         return {
             "points": points,
             "stats": {
                 "latency_ms": _average(latency_sum, received),
+                "latency_min_ms": latency_min,
+                "latency_max_ms": latency_max,
+                "latency_p95_ms": latency_p95,
+                "latency_p99_ms": latency_p99,
                 "jitter_ms": _average(jitter_sum, jitter_count),
                 "loss_pct": _loss_pct(lost, received),
                 "sent": lost + received,
@@ -351,6 +424,26 @@ class Storage:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
             return self._outage_results(db, start, end)
+
+    def spikes(self, start: float, end: float, target_id: int | None = None) -> dict:
+        filter_sql = "FROM spikes WHERE timestamp BETWEEN ? AND ?"
+        parameters = (start, end)
+        if target_id is not None:
+            filter_sql += " AND target_id = ?"
+            parameters += (target_id,)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            rows = db.execute(
+                f"""
+                SELECT target_id, timestamp, latency_ms, threshold_ms {filter_sql}
+                ORDER BY timestamp DESC, sample_id DESC LIMIT ?
+                """,
+                (*parameters, MAX_SPIKES),
+            ).fetchall()
+            total = len(rows)
+            if total == MAX_SPIKES:
+                total = db.execute("SELECT COUNT(*) " + filter_sql, parameters).fetchone()[0]
+            return {"spikes": [dict(row) for row in rows], "spikes_total": total}
 
     def export_samples(self, target_id: int, start: float, end: float) -> Iterator[dict]:
         # A watermark keeps new inserts outside a running export. Each batch closes its

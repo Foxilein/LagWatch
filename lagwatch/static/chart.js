@@ -1,13 +1,13 @@
 const HOUR = 60 * 60 * 1000;
 const STEPS = 4;
+const COMPARISON_DASHES = [[7, 4], [2, 4], [7, 4, 2, 4]];
 
-function latencyScale(points, metrics) {
+function latencyScale(series) {
   let highest = 0;
-  for (const point of points) {
-    for (const { key } of metrics) {
-      if (key !== 'loss' && Number.isFinite(point[key])) {
-        highest = Math.max(highest, point[key]);
-      }
+  for (const { key, segments: paths } of series) {
+    if (key === 'loss') continue;
+    for (const path of paths) {
+      for (const point of path) highest = Math.max(highest, point[key]);
     }
   }
   const step = Math.max(1, highest / STEPS);
@@ -16,15 +16,15 @@ function latencyScale(points, metrics) {
   return multiplier * magnitude * STEPS;
 }
 
-function nearestIndex(points, timestamp) {
+function nearestIndex(timestamps, timestamp) {
   let low = 0;
-  let high = points.length - 1;
+  let high = timestamps.length - 1;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (points[middle].timestamp < timestamp) low = middle + 1;
+    if (timestamps[middle] < timestamp) low = middle + 1;
     else high = middle;
   }
-  if (low > 0 && timestamp - points[low - 1].timestamp < points[low].timestamp - timestamp) {
+  if (low > 0 && timestamp - timestamps[low - 1] < timestamps[low] - timestamp) {
     return low - 1;
   }
   return low;
@@ -68,17 +68,46 @@ export class HistoryChart {
     canvas.addEventListener('keydown', event => this.handleKey(event));
   }
 
-  setData({ points = [], start, end, locale, metrics = [], gapMs = Infinity,
+  setData({ points = [], start, end, locale, metrics = [], comparisons = [], gapMs = Infinity, bucketMs = 0,
     emptyLabel = '', noValueLabel = '—', ariaLabel = '' }) {
-    const selectedTime = this.points?.[this.selected]?.timestamp;
-    this.points = points.filter(point => Number.isFinite(point.timestamp));
+    const selectedTime = this.timeline?.[this.selected];
     this.start = start;
     this.end = Math.max(start + 1, end);
-    this.metrics = metrics.filter(metric => metric.visible !== false);
-    this.hasLatency = this.metrics.some(metric => metric.key !== 'loss');
-    this.hasLoss = this.metrics.some(metric => metric.key === 'loss');
-    this.maxLatency = latencyScale(this.points, this.metrics);
-    this.series = this.metrics.map(metric => ({ ...metric, segments: segments(this.points, metric.key, gapMs) }));
+    const lastBucket = bucketMs > 0 ? Math.ceil((this.end - start) / bucketMs) - 1 : 0;
+    this.bucketKey = bucketMs > 0
+      ? timestamp => Math.min(lastBucket, Math.floor((timestamp - start) / bucketMs))
+      : timestamp => timestamp;
+    const mainPoints = points.filter(point => Number.isFinite(point.timestamp));
+    const primary = metrics.filter(metric => metric.visible !== false)
+      .map(metric => ({ ...metric, points: mainPoints, gapMs }));
+    const overlays = comparisons.slice(0, COMPARISON_DASHES.length)
+      .map((comparison, index) => ({
+        ...comparison,
+        key: 'latency',
+        unit: 'ms',
+        dash: comparison.dash?.length ? comparison.dash : COMPARISON_DASHES[index],
+        gapMs: comparison.gapMs ?? gapMs,
+        points: (comparison.points ?? []).filter(point => Number.isFinite(point.timestamp)),
+      }))
+      .filter(comparison => comparison.visible !== false);
+    const timestampByBucket = new Map();
+    this.series = [...primary, ...overlays].map(({ points: samples, gapMs: maxGap, ...metric }) => {
+      const paths = segments(samples, metric.key, maxGap);
+      const valuesByBucket = new Map();
+      for (const path of paths) {
+        for (const point of path) {
+          const bucket = this.bucketKey(point.timestamp);
+          valuesByBucket.set(bucket, point);
+          // Each target can be probed at a different time within the same history bucket.
+          if (!timestampByBucket.has(bucket)) timestampByBucket.set(bucket, point.timestamp);
+        }
+      }
+      return { ...metric, segments: paths, valuesByBucket };
+    });
+    this.timeline = [...timestampByBucket.values()].sort((a, b) => a - b);
+    this.hasLatency = this.series.some(metric => metric.key !== 'loss');
+    this.hasLoss = this.series.some(metric => metric.key === 'loss');
+    this.maxLatency = latencyScale(this.series);
     this.emptyLabel = emptyLabel;
     this.noValueLabel = noValueLabel;
     this.number = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
@@ -88,9 +117,9 @@ export class HistoryChart {
     if (this.end - start <= HOUR / 6) timeOptions.second = '2-digit';
     this.time = new Intl.DateTimeFormat(locale, timeOptions);
     this.canvas.setAttribute('aria-label', ariaLabel);
-    this.selected = this.points.length && Number.isFinite(selectedTime)
-      && selectedTime >= start && selectedTime <= end && this.metrics.length
-      ? nearestIndex(this.points, selectedTime) : null;
+    this.selected = this.timeline.length && Number.isFinite(selectedTime)
+      && selectedTime >= start && selectedTime <= end
+      ? nearestIndex(this.timeline, selectedTime) : null;
     this.render();
   }
 
@@ -106,7 +135,7 @@ export class HistoryChart {
   }
 
   handlePointer(event) {
-    if (!this.points?.length || !this.metrics.length || !this.plot) return;
+    if (!this.timeline?.length || !this.plot) return;
     const bounds = this.canvas.getBoundingClientRect();
     const { left, right, top, bottom } = this.plot;
     const x = event.clientX - bounds.left;
@@ -116,7 +145,7 @@ export class HistoryChart {
       return;
     }
     const timestamp = this.start + (x - left) / (right - left) * (this.end - this.start);
-    const selected = nearestIndex(this.points, timestamp);
+    const selected = nearestIndex(this.timeline, timestamp);
     if (selected === this.selected && !this.keyboard) return;
     this.keyboard = false;
     this.selected = selected;
@@ -124,10 +153,10 @@ export class HistoryChart {
   }
 
   handleKey(event) {
-    if (!this.points?.length || !this.metrics.length) return;
-    const last = this.points.length - 1;
+    if (!this.timeline?.length) return;
+    const last = this.timeline.length - 1;
     const choices = {
-      ArrowLeft: Math.max(0, (this.selected ?? this.points.length) - 1),
+      ArrowLeft: Math.max(0, (this.selected ?? this.timeline.length) - 1),
       ArrowRight: Math.min(last, (this.selected ?? -1) + 1),
       Home: 0,
       End: last,
@@ -187,8 +216,9 @@ export class HistoryChart {
     const { ctx, plot } = this;
     ctx.lineWidth = 1.8;
     ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
+    ctx.lineCap = metric.dash ? 'butt' : 'round';
     ctx.strokeStyle = metric.color;
+    ctx.setLineDash(metric.dash ?? []);
     for (const path of metric.segments) {
       if (path.length === 1) {
         ctx.fillStyle = metric.color;
@@ -204,7 +234,7 @@ export class HistoryChart {
           ctx.lineTo(this.getX(point.timestamp), this.getY(point, metric));
         }
       };
-      if (metric.key === 'latency') {
+      if (metric.key === 'latency' && !metric.dash) {
         const fill = ctx.createLinearGradient(0, plot.top, 0, plot.bottom);
         fill.addColorStop(0, metric.color);
         fill.addColorStop(1, 'transparent');
@@ -225,14 +255,16 @@ export class HistoryChart {
   }
 
   showSelection(width, height) {
-    const point = this.points[this.selected];
-    if (!point) {
+    const timestamp = this.timeline[this.selected];
+    if (timestamp === undefined) {
       this.tooltip.hidden = true;
       return;
     }
     const { ctx, plot, tooltip } = this;
-    const x = this.getX(point.timestamp);
+    const x = this.getX(timestamp);
+    const bucket = this.bucketKey(timestamp);
     ctx.strokeStyle = this.colors.crosshair;
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.setLineDash([4, 4]);
     ctx.moveTo(x, plot.top);
@@ -242,20 +274,20 @@ export class HistoryChart {
 
     const heading = document.createElement('strong');
     heading.className = 'chart-tooltip-time';
-    heading.textContent = this.date.format(point.timestamp);
+    heading.textContent = this.date.format(timestamp);
     const details = document.createElement('dl');
-    for (const metric of this.metrics) {
-      const value = point[metric.key];
+    for (const metric of this.series) {
+      const point = metric.valuesByBucket.get(bucket);
       const row = document.createElement('div');
       const label = document.createElement('dt');
       const number = document.createElement('dd');
       label.textContent = metric.label;
       number.textContent = this.noValueLabel;
-      if (Number.isFinite(value)) {
-        number.textContent = `${this.number.format(value)} ${metric.unit}`;
+      if (point) {
+        number.textContent = `${this.number.format(point[metric.key])} ${metric.unit}`;
         ctx.fillStyle = metric.color;
         ctx.beginPath();
-        ctx.arc(x, this.getY(point, metric), 3.5, 0, Math.PI * 2);
+        ctx.arc(this.getX(point.timestamp), this.getY(point, metric), 3.5, 0, Math.PI * 2);
         ctx.fill();
       }
       row.append(label, number);
@@ -271,7 +303,7 @@ export class HistoryChart {
   }
 
   render() {
-    if (!this.points || !this.ctx) return;
+    if (!this.series || !this.ctx) return;
     const { canvas, ctx } = this;
     const { width, height } = canvas.getBoundingClientRect();
     if (width < 100 || height < 70) return;
