@@ -1,0 +1,39 @@
+services:
+  lagwatch:
+    image: lagwatch:0.1.0
+    build: .
+    network_mode: host
+    environment:
+      LAGWATCH_HOST: "${LAGWATCH_HOST:-127.0.0.1}"
+      LAGWATCH_PORT: "${LAGWATCH_PORT:-8765}"
+      LAGWATCH_TRUSTED_HOSTS: "${LAGWATCH_TRUSTED_HOSTS:-}"
+      LAGWATCH_RETENTION_DAYS: "${LAGWATCH_RETENTION_DAYS:-30}"
+    volumes:
+      - lagwatch-data:/data
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    read_only: true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os
+          import urllib.request
+          host = os.environ["LAGWATCH_HOST"]
+          host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+          if ":" in host:
+              host = f"[{host}]"
+          port = os.environ["LAGWATCH_PORT"]
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          with opener.open(f"http://{host}:{port}/api/health", timeout=2) as response:
+              assert response.status == 200
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 2s
+
+volumes:
+  lagwatch-data:
