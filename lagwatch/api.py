@@ -32,7 +32,7 @@ TargetID = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
     "font-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; "
-    "frame-ancestors 'none'; form-action 'self'"
+    "frame-ancestors 'none'; form-action 'self'; manifest-src 'self'; worker-src 'self'"
 )
 
 
@@ -73,6 +73,7 @@ class TargetInput(BaseModel):
     host: str = Field(min_length=1, max_length=254)
     interval_seconds: int = Field(default=2, ge=1, le=300, strict=True)
     enabled: bool = Field(default=True, strict=True)
+    spike_threshold_ms: float | None = Field(default=None, ge=1, le=60000, strict=True)
 
     @field_validator("name")
     @classmethod
@@ -221,6 +222,14 @@ def create_app(config: Settings, *, probe=ping, gateway=detect_gateway) -> FastA
     def dashboard():
         return FileResponse(_STATIC / "index.html")
 
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def manifest():
+        return FileResponse(_STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+    @app.get("/sw.js", include_in_schema=False)
+    def service_worker():
+        return FileResponse(_STATIC / "sw.js", media_type="text/javascript")
+
     @app.get("/api/health")
     def health():
         return {"status": "ok", "version": __version__}
@@ -248,7 +257,10 @@ def create_app(config: Settings, *, probe=ping, gateway=detect_gateway) -> FastA
 
     @app.put("/api/targets/{target_id}")
     async def update_target(target_id: TargetID, target: TargetInput, request: Request):
-        updated = await asyncio.to_thread(storage.update_target, target_id, target.model_dump())
+        values = target.model_dump()
+        if "spike_threshold_ms" not in target.model_fields_set:
+            del values["spike_threshold_ms"]
+        updated = await asyncio.to_thread(storage.update_target, target_id, values)
         if updated is None:
             raise _missing_target()
         request.app.state.monitor.wake()
@@ -265,14 +277,24 @@ def create_app(config: Settings, *, probe=ping, gateway=detect_gateway) -> FastA
     def outages(time_range: Annotated[tuple[float, float], Depends(_time_range)]):
         return storage.outages(*time_range)
 
+    @app.get("/api/spikes")
+    def spikes(
+        time_range: Annotated[tuple[float, float], Depends(_time_range)],
+        target_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    ):
+        if target_id is not None and storage.get_target(target_id) is None:
+            raise _missing_target()
+        return storage.spikes(*time_range, target_id=target_id)
+
     @app.get("/api/targets/{target_id}/history")
     def history(
         target_id: TargetID,
         time_range: Annotated[tuple[float, float], Depends(_time_range)],
+        series_only: bool = False,
     ):
         if storage.get_target(target_id) is None:
             raise _missing_target()
-        return storage.history(target_id, *time_range)
+        return storage.history(target_id, *time_range, series_only=series_only)
 
     @app.get("/api/targets/{target_id}/export.csv")
     def export(
